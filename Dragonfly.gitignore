@@ -1,0 +1,8 @@
+# Ignore large raw Dragonfly voxel exports
+roi_csvs/
+*.tif
+*.tiff
+
+# Ignore Python cache files
+__pycache__/
+*.pyc
