@@ -1,137 +1,233 @@
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import curve_fit
+from scipy.signal import find_peaks
 from scipy.stats import norm
 import streamlit as st
 
-st.set_page_config(page_title="XCT PCB Material Classifier", layout="wide")
-st.title("XCT Material Calibration & Classification Suite")
-
-# Sidebar settings
-bin_width = st.sidebar.slider(
-    "Histogram Bin Width ($I_{norm}$ units)",
-    min_value=1.0,
-    max_value=20.0,
-    value=5.0,
-    step=0.5,
-)
-
-
-def gaussian(x, amp, mu, sigma):
-  return amp * np.exp(-((x - mu) ** 2) / (2 * sigma**2))
-
-
-def extract_voxel_values(uploaded_file):
-  df = pd.read_csv(uploaded_file)
-  possible_cols = [
-      col
-      for col in df.columns
-      if any(k in col.lower() for k in ["val", "int", "gray", "norm", "scalar"])
-  ]
-  if possible_cols:
-    values = df[possible_cols[0]].dropna().values
-  else:
-    values = df.iloc[:, -1].dropna().values
-  return values.astype(float)
-
-
-# Create the two workflow tabs
-tab1, tab2 = st.tabs(
-    ["1. Build Calibration LUT", "2. Classify New PCB Scan"]
-)
+st.set_page_config(page_title="XCT Multi-Peak Material Classifier", layout="wide")
+st.title("XCT Multi-Peak Calibration & Material Classifier")
 
 # ==========================================
-# TAB 1: CALIBRATION & LUT GENERATION
+# HELPER FUNCTIONS
+# ==========================================
+def multi_gaussian(x, *params):
+  """Sum of N Gaussian curves: params = [amp1, mu1, sigma1, amp2, mu2, sigma2, ...]"""
+  y = np.zeros_like(x, dtype=float)
+  for i in range(0, len(params), 3):
+    amp = params[i]
+    mu = params[i + 1]
+    sigma = params[i + 2]
+    y += amp * np.exp(-((x - mu) ** 2) / (2 * sigma**2))
+  return y
+
+def parse_dragonfly_csv(df, bin_width=1.0):
+  """
+    Automatically parses:
+    1) Dragonfly 3-column Histogram CSV: ['Bin Start (CU)', 'Bin End (CU)', 'Value']
+    2) 2-column Histogram CSV: ['Bin Center', 'Count']
+    3) Single/Multi-column Voxel list
+    """
+  cols = [c.strip() for c in df.columns]
+  df.columns = cols
+
+  # Case 1: Dragonfly 3-column Histogram ('Bin Start...', 'Bin End...', 'Value')
+  start_cols = [c for c in cols if "start" in c.lower()]
+  end_cols = [c for c in cols if "end" in c.lower()]
+  val_cols = [c for c in cols if c.lower() in ["value", "count", "counts", "frequency"]]
+
+  if start_cols and end_cols and val_cols:
+    bin_start = df[start_cols[0]].values.astype(float)
+    bin_end = df[end_cols[0]].values.astype(float)
+    x = 0.5 * (bin_start + bin_end)
+    counts = df[val_cols[0]].values.astype(float)
+    format_detected = "Dragonfly 3-Column Histogram (Bin Start, Bin End, Value)"
+
+  # Case 2: 2-column Histogram
+  elif len(cols) == 2:
+    x = df[cols[0]].values.astype(float)
+    counts = df[cols[1]].values.astype(float)
+    format_detected = "2-Column Histogram (Bin Center, Count)"
+
+  # Case 3: Raw Voxel List
+  else:
+    values = df[cols[-1]].dropna().values.astype(float)
+    p01, p999 = np.percentile(values, [0.1, 99.9])
+    bins = np.arange(p01, p999 + bin_width, bin_width)
+    counts, edges = np.histogram(values, bins=bins)
+    x = 0.5 * (edges[:-1] + edges[1:])
+    format_detected = "Raw Voxel List"
+
+  # Sort by attenuation intensity (X)
+  order = np.argsort(x)
+  x, counts = x[order], counts[order]
+
+  # Trim trailing/leading zero-count padding
+  non_zero = counts > 0
+  if np.any(non_zero):
+    first_idx = max(0, np.argmax(non_zero) - 2)
+    last_idx = min(len(counts), len(counts) - np.argmax(non_zero[::-1]) + 2)
+    x = x[first_idx:last_idx]
+    counts = counts[first_idx:last_idx]
+
+  dx = np.median(np.diff(x)) if len(x) > 1 else 1.0
+  total_area = np.sum(counts) * dx
+  density = counts / total_area if total_area > 0 else counts
+
+  return x, density, counts, format_detected
+
+# ==========================================
+# TABS
+# ==========================================
+tab1, tab2 = st.tabs([
+    "1. Multi-Peak Extraction & LUT Builder",
+    "2. Classify New Scan",
+])
+
+# ==========================================
+# TAB 1: MULTI-PEAK DECONVOLUTION
 # ==========================================
 with tab1:
-  st.header("Step 1: Build Material Lookup Table (LUT)")
+  st.header("Step 1: Extract All Material Peaks from Global Histogram")
   st.write(
-      "Upload eroded Dragonfly ROI voxel CSV files from your SEM-EDS"
-      " correlated scan."
+      "Upload your Dragonfly Histogram CSV (`Bin Start`, `Bin End`, `Value`) to"
+      " fit individual Gaussian curves to every material peak."
   )
 
-  uploaded_files = st.file_uploader(
-      "Drag and drop ROI CSV files (e.g., Copper.csv, Aluminum.csv,"
-      " Fiberglass.csv)",
+  uploaded_file = st.file_uploader(
+      "Upload Dragonfly Histogram CSV",
       type=["csv"],
-      accept_multiple_files=True,
-      key="lut_uploader",
+      key="global_hist_uploader",
   )
 
-  if uploaded_files:
-    lut_records = []
-    fig, ax = plt.subplots(figsize=(11, 5), dpi=150)
-    colors = plt.cm.tab10(np.linspace(0, 1, len(uploaded_files)))
+  if uploaded_file is not None:
+    df = pd.read_csv(uploaded_file)
+    x, density, raw_counts, fmt = parse_dragonfly_csv(df)
+    st.success(f"Detected format: **{fmt}** ({len(x)} active bins)")
 
-    for idx, file in enumerate(uploaded_files):
-      material_name = file.name.rsplit(".", 1)[0]
-      values = extract_voxel_values(file)
+    # Sidebar controls for peak detection sensitivity
+    st.sidebar.header("Peak Detection Settings")
+    smooth_sigma = st.sidebar.slider(
+        "Smoothing (for peak detection only)", 0.5, 5.0, 1.2, 0.2
+    )
+    prominence_pct = st.sidebar.slider(
+        "Minimum Peak Prominence (% of max peak)", 0.2, 25.0, 1.5, 0.2
+    )
+    min_dist_bins = st.sidebar.slider(
+        "Minimum Distance Between Peaks (bins)", 2, 40, 5, 1
+    )
+    use_log_detect = st.sidebar.checkbox(
+        "Detect small metal peaks on Log scale (recommended)",
+        value=True,
+    )
+    exclude_air_peak = st.sidebar.checkbox(
+        "Ignore the background Air peak near 0 when fitting solid materials",
+        value=False,
+    )
 
-      if len(values) < 10:
-        st.warning(f"Skipping {material_name}: too few voxels ({len(values)}).")
-        continue
+    # Optional filter to exclude air peak near 0
+    if exclude_air_peak:
+      mask = x > 5.0
+      x, density, raw_counts = x[mask], density[mask], raw_counts[mask]
+      dx = np.median(np.diff(x)) if len(x) > 1 else 1.0
+      density = raw_counts / (np.sum(raw_counts) * dx)
 
-      raw_mean = np.mean(values)
-      raw_std = np.std(values)
-      median_val = np.median(values)
+    # Locate initial peak centers
+    y_smooth = gaussian_filter1d(density, sigma=smooth_sigma)
+    detect_signal = np.log1p(y_smooth * 1000) if use_log_detect else y_smooth
+    prominence_thresh = (prominence_pct / 100.0) * np.max(detect_signal)
 
-      p1, p99 = np.percentile(values, [1, 99])
-      bins = np.arange(p1 - bin_width * 2, p99 + bin_width * 3, bin_width)
-      counts, bin_edges = np.histogram(values, bins=bins, density=True)
-      bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    peak_indices, _ = find_peaks(
+        detect_signal, prominence=prominence_thresh, distance=min_dist_bins
+    )
+
+    if len(peak_indices) == 0:
+      st.warning(
+          "No peaks detected. Try lowering 'Minimum Peak Prominence' in the"
+          " left sidebar."
+      )
+    else:
+      p0 = []
+      lower_bounds = []
+      upper_bounds = []
+      x_span = np.max(x) - np.min(x)
+      default_sigma = max(x_span / (len(peak_indices) * 8.0), 0.5)
+
+      for idx in peak_indices:
+        amp_guess = density[idx]
+        mu_guess = x[idx]
+        p0.extend([amp_guess, mu_guess, default_sigma])
+        lower_bounds.extend([0.0, np.min(x), 0.1])
+        upper_bounds.extend([np.max(density) * 2.0, np.max(x), x_span / 2.0])
 
       try:
-        p0 = [np.max(counts), median_val, raw_std]
-        bounds = ([0, p1, 0.1], [np.inf, p99, (p99 - p1)])
-        popt, _ = curve_fit(gaussian, bin_centers, counts, p0=p0, bounds=bounds)
-        fit_amp, fit_mu, fit_sigma = popt
-        fit_sigma = abs(fit_sigma)
-      except Exception:
-        st.warning(f"Curve fit fell back to raw stats for {material_name}.")
-        fit_mu, fit_sigma = raw_mean, raw_std
-        fit_amp = norm.pdf(fit_mu, fit_mu, fit_sigma)
+        popt, _ = curve_fit(
+            multi_gaussian,
+            x,
+            density,
+            p0=p0,
+            bounds=(lower_bounds, upper_bounds),
+            maxfev=15000,
+        )
+      except Exception as e:
+        st.warning(
+            f"Multi-Gaussian optimization used initial peak estimates ({e})."
+        )
+        popt = p0
 
-      lut_records.append({
-          "Material": material_name,
-          "Voxel_Count": len(values),
-          "Gaussian_Mean_Mu": round(fit_mu, 2),
-          "Gaussian_Std_Sigma": round(fit_sigma, 2),
-          "Raw_Mean": round(raw_mean, 2),
-          "Raw_Std": round(raw_std, 2),
-          "Recommended_Min_2Sigma": round(fit_mu - 2 * fit_sigma, 2),
-          "Recommended_Max_2Sigma": round(fit_mu + 2 * fit_sigma, 2),
-      })
+      peaks_list = []
+      for i in range(0, len(popt), 3):
+        amp, mu, sigma = popt[i], popt[i + 1], abs(popt[i + 2])
+        area = amp * sigma * np.sqrt(2 * np.pi)
+        peaks_list.append({
+            "Amplitude": amp,
+            "Gaussian_Mean_Mu": round(mu, 2),
+            "Gaussian_Std_Sigma": round(sigma, 2),
+            "Area": area,
+        })
 
-      color = colors[idx]
-      ax.hist(
-          values,
-          bins=bins,
-          density=True,
-          alpha=0.25,
-          color=color,
-          label=f"{material_name} (Data)",
+      peaks_df = (
+          pd.DataFrame(peaks_list)
+          .sort_values(by="Gaussian_Mean_Mu")
+          .reset_index(drop=True)
       )
-      x_smooth = np.linspace(fit_mu - 4 * fit_sigma, fit_mu + 4 * fit_sigma, 300)
-      ax.plot(
-          x_smooth,
-          gaussian(x_smooth, fit_amp, fit_mu, fit_sigma),
-          color=color,
-          linewidth=2,
-          label=(
-              f"{material_name} Fit ($\mu$={fit_mu:.1f}, $\sigma$={fit_sigma:.1f})"
-          ),
+      total_area = peaks_df["Area"].sum()
+      peaks_df["Est_Volume_Percent"] = np.round(
+          (peaks_df["Area"] / total_area) * 100, 2
+      )
+      peaks_df.insert(
+          0,
+          "Material",
+          [f"Material_{i+1}" for i in range(len(peaks_df))],
       )
 
-    if lut_records:
-      lut_df = pd.DataFrame(lut_records).sort_values(by="Gaussian_Mean_Mu")
-      # Store in session state so Tab 2 can use it immediately without re-uploading
-      st.session_state["active_lut"] = lut_df
+      st.subheader(
+          f"Detected {len(peaks_df)} Attenuation Peaks (Edit Material Names"
+          " Below)"
+      )
+      st.caption(
+          "Double-click any cell in the 'Material' column to name your phases"
+          " (e.g., Air, Slag_Matrix, Metal_Phase)."
+      )
 
-      st.subheader("Generated Material Lookup Table (LUT)")
-      st.dataframe(lut_df, use_container_width=True)
+      display_cols = [
+          "Material",
+          "Gaussian_Mean_Mu",
+          "Gaussian_Std_Sigma",
+          "Est_Volume_Percent",
+      ]
+      edited_df = st.data_editor(
+          peaks_df[display_cols],
+          use_container_width=True,
+          num_rows="dynamic",
+          key="lut_editor",
+      )
 
-      csv_buffer = lut_df.to_csv(index=False).encode("utf-8")
+      st.session_state["active_lut"] = edited_df
+
+      csv_buffer = edited_df.to_csv(index=False).encode("utf-8")
       st.download_button(
           label="Download material_lut.csv",
           data=csv_buffer,
@@ -139,145 +235,72 @@ with tab1:
           mime="text/csv",
       )
 
-      st.subheader("Normalized XCT Attenuation Peaks ($I_{norm}$)")
-      ax.set_xlabel(
-          "Normalized Attenuation Index ($I_{norm}$: Air = 0, Pure Cu = 1000)"
+      # Plot full histogram + total sum fit + individual material Gaussians
+      fig, ax = plt.subplots(figsize=(12, 5.5), dpi=150)
+      dx = np.median(np.diff(x)) if len(x) > 1 else 1.0
+      ax.bar(
+          x,
+          density,
+          width=dx * 0.9,
+          color="lightgray",
+          edgecolor="none",
+          label="Measured Sample Histogram",
       )
+
+      x_dense = np.linspace(np.min(x), np.max(x), 1000)
+      y_total_fit = multi_gaussian(x_dense, *popt)
+      ax.plot(
+          x_dense,
+          y_total_fit,
+          color="black",
+          linestyle="--",
+          linewidth=1.5,
+          label="Combined Multi-Gaussian Fit",
+      )
+
+      colors = plt.cm.tab10(np.linspace(0, 1, len(peaks_df)))
+      for idx, row in peaks_df.iterrows():
+        mat_label = (
+            edited_df.iloc[idx]["Material"]
+            if idx < len(edited_df)
+            else row["Material"]
+        )
+        mu = row["Gaussian_Mean_Mu"]
+        sigma = row["Gaussian_Std_Sigma"]
+        amp = row["Amplitude"]
+        y_ind = amp * np.exp(-((x_dense - mu) ** 2) / (2 * sigma**2))
+
+        ax.plot(
+            x_dense,
+            y_ind,
+            color=colors[idx],
+            linewidth=2.2,
+            label=f"{mat_label} ($\mu$={mu:.1f}, $\sigma$={sigma:.1f})",
+        )
+        ax.fill_between(x_dense, y_ind, color=colors[idx], alpha=0.15)
+
+      ax.set_title("Multi-Material XCT Attenuation Decomposition")
+      ax.set_xlabel("Calibrated Attenuation Scale (CU)")
       ax.set_ylabel("Probability Density")
-      ax.set_xlim(-100, 1200)
       ax.grid(True, linestyle="--", alpha=0.4)
-      ax.legend(loc="upper right", fontsize=8)
+      ax.legend(loc="upper right", fontsize=8.5)
       st.pyplot(fig)
 
 # ==========================================
-# TAB 2: UNKNOWN SAMPLE CLASSIFICATION
+# TAB 2: CLASSIFY NEW SCAN USING LUT
 # ==========================================
 with tab2:
-  st.header("Step 2: Classify New PCB Scan Without Chemical Analysis")
+  st.header("Step 2: Classify New Scan Without Chemical Analysis")
   st.write(
-      "Upload your calibrated `material_lut.csv` and a normalized ($I_{norm}$)"
-      " voxel or histogram CSV from a new PCB sample."
+      "Upload your calibrated `material_lut.csv` and a Dragonfly Histogram CSV"
+      " (`Bin Start`, `Bin End`, `Value`) from a new scan."
   )
 
   col1, col2 = st.columns(2)
   with col1:
     lut_file = st.file_uploader(
-        "1. Upload material_lut.csv (or generate in Tab 1)",
+        "1. Upload material_lut.csv (or use Tab 1)",
         type=["csv"],
         key="lut_input",
     )
   with col2:
-    sample_file = st.file_uploader(
-        "2. Upload New PCB Scan CSV (Voxel export or Histogram CSV)",
-        type=["csv"],
-        key="sample_input",
-    )
-
-  # Load LUT either from uploaded file or Tab 1 session memory
-  active_lut = None
-  if lut_file is not None:
-    active_lut = pd.read_csv(lut_file)
-  elif "active_lut" in st.session_state:
-    active_lut = st.session_state["active_lut"]
-    st.info("Using the LUT just generated in Tab 1.")
-
-  exclude_air = st.checkbox(
-      "Exclude 'Air' / void space from solid PCB material percentages",
-      value=True,
-  )
-
-  if active_lut is not None and sample_file is not None:
-    sample_df = pd.read_csv(sample_file)
-
-    # Detect if user uploaded a 2-column Histogram CSV (Bin, Count) or a Voxel list
-    count_cols = [c for c in sample_df.columns if "count" in c.lower() or "freq" in c.lower()]
-    if len(sample_df.columns) == 2 and count_cols:
-      val_col = [c for c in sample_df.columns if c not in count_cols][0]
-      intensities = sample_df[val_col].values.astype(float)
-      weights = sample_df[count_cols[0]].values.astype(float)
-    else:
-      sample_file.seek(0)
-      intensities = extract_voxel_values(sample_file)
-      weights = np.ones_like(intensities)
-
-    # Calculate Gaussian Probability Density for every material at each intensity
-    materials = active_lut["Material"].tolist()
-    mus = active_lut["Gaussian_Mean_Mu"].values
-    sigmas = active_lut["Gaussian_Std_Sigma"].values
-
-    # Shape: (num_points, num_materials)
-    probs = np.column_stack(
-        [norm.pdf(intensities, mu, sigma) for mu, sigma in zip(mus, sigmas)]
-    )
-
-    # Assign each voxel/bin to the material with the highest probability
-    assigned_idx = np.argmax(probs, axis=1)
-
-    results = []
-    total_weight = np.sum(weights)
-
-    for i, mat in enumerate(materials):
-      mat_weight = np.sum(weights[assigned_idx == i])
-      results.append({
-          "Material": mat,
-          "Estimated_Voxels": int(mat_weight),
-          "Total_Volume_Percent": round((mat_weight / total_weight) * 100, 2),
-      })
-
-    res_df = pd.DataFrame(results)
-
-    # Optionally recalculate percentages among solid PCB components only
-    if exclude_air:
-      solid_mask = ~res_df["Material"].str.lower().str.contains("air|void|pore")
-      solid_total = res_df.loc[solid_mask, "Estimated_Voxels"].sum()
-      if solid_total > 0:
-        res_df["Solid_PCB_Percent"] = np.where(
-            solid_mask,
-            np.round((res_df["Estimated_Voxels"] / solid_total) * 100, 2),
-            0.0,
-        )
-
-    st.subheader("Estimated Material Composition")
-    st.dataframe(res_df, use_container_width=True)
-
-    # Download composition report
-    res_csv = res_df.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        label="Download Composition Report (CSV)",
-        data=res_csv,
-        file_name="pcb_material_composition.csv",
-        mime="text/csv",
-    )
-
-    # Plot sample histogram with LUT decision boundaries
-    fig2, ax2 = plt.subplots(figsize=(11, 5), dpi=150)
-    bins = np.arange(-50, 1150, bin_width)
-    ax2.hist(
-        intensities,
-        bins=bins,
-        weights=weights,
-        density=True,
-        color="gray",
-        alpha=0.35,
-        label="Unknown PCB Sample Histogram",
-    )
-
-    colors = plt.cm.tab10(np.linspace(0, 1, len(materials)))
-    x_grid = np.linspace(-50, 1150, 600)
-    for i, (mat, mu, sigma) in enumerate(zip(materials, mus, sigmas)):
-      y_curve = norm.pdf(x_grid, mu, sigma)
-      # Scale curve height visually to match sample peak
-      ax2.plot(
-          x_grid,
-          y_curve,
-          color=colors[i],
-          linewidth=2,
-          label=f"{mat} ($\mu$={mu:.1f})",
-      )
-
-    ax2.set_xlabel("Normalized Attenuation Index ($I_{norm}$)")
-    ax2.set_ylabel("Probability Density")
-    ax2.set_xlim(-50, 1150)
-    ax2.grid(True, linestyle="--", alpha=0.4)
-    ax2.legend(loc="upper right", fontsize=8)
-    st.pyplot(fig2)
