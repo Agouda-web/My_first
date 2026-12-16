@@ -10,9 +10,7 @@ import streamlit as st
 st.set_page_config(page_title="XCT Multi-Peak Material Classifier", layout="wide")
 st.title("XCT Multi-Peak Calibration & Material Classifier")
 
-# ==========================================
-# HELPER FUNCTIONS
-# ==========================================
+
 def multi_gaussian(x, *params):
   """Sum of N Gaussian curves: params = [amp1, mu1, sigma1, amp2, mu2, sigma2, ...]"""
   y = np.zeros_like(x, dtype=float)
@@ -22,6 +20,7 @@ def multi_gaussian(x, *params):
     sigma = params[i + 2]
     y += amp * np.exp(-((x - mu) ** 2) / (2 * sigma**2))
   return y
+
 
 def parse_dragonfly_csv(df, bin_width=1.0):
   """
@@ -33,10 +32,11 @@ def parse_dragonfly_csv(df, bin_width=1.0):
   cols = [c.strip() for c in df.columns]
   df.columns = cols
 
-  # Case 1: Dragonfly 3-column Histogram ('Bin Start...', 'Bin End...', 'Value')
   start_cols = [c for c in cols if "start" in c.lower()]
   end_cols = [c for c in cols if "end" in c.lower()]
-  val_cols = [c for c in cols if c.lower() in ["value", "count", "counts", "frequency"]]
+  val_cols = [
+      c for c in cols if c.lower() in ["value", "count", "counts", "frequency"]
+  ]
 
   if start_cols and end_cols and val_cols:
     bin_start = df[start_cols[0]].values.astype(float)
@@ -44,14 +44,10 @@ def parse_dragonfly_csv(df, bin_width=1.0):
     x = 0.5 * (bin_start + bin_end)
     counts = df[val_cols[0]].values.astype(float)
     format_detected = "Dragonfly 3-Column Histogram (Bin Start, Bin End, Value)"
-
-  # Case 2: 2-column Histogram
   elif len(cols) == 2:
     x = df[cols[0]].values.astype(float)
     counts = df[cols[1]].values.astype(float)
     format_detected = "2-Column Histogram (Bin Center, Count)"
-
-  # Case 3: Raw Voxel List
   else:
     values = df[cols[-1]].dropna().values.astype(float)
     p01, p999 = np.percentile(values, [0.1, 99.9])
@@ -60,11 +56,9 @@ def parse_dragonfly_csv(df, bin_width=1.0):
     x = 0.5 * (edges[:-1] + edges[1:])
     format_detected = "Raw Voxel List"
 
-  # Sort by attenuation intensity (X)
   order = np.argsort(x)
   x, counts = x[order], counts[order]
 
-  # Trim trailing/leading zero-count padding
   non_zero = counts > 0
   if np.any(non_zero):
     first_idx = max(0, np.argmax(non_zero) - 2)
@@ -78,17 +72,12 @@ def parse_dragonfly_csv(df, bin_width=1.0):
 
   return x, density, counts, format_detected
 
-# ==========================================
-# TABS
-# ==========================================
+
 tab1, tab2 = st.tabs([
     "1. Multi-Peak Extraction & LUT Builder",
     "2. Classify New Scan",
 ])
 
-# ==========================================
-# TAB 1: MULTI-PEAK DECONVOLUTION
-# ==========================================
 with tab1:
   st.header("Step 1: Extract All Material Peaks from Global Histogram")
   st.write(
@@ -107,7 +96,6 @@ with tab1:
     x, density, raw_counts, fmt = parse_dragonfly_csv(df)
     st.success(f"Detected format: **{fmt}** ({len(x)} active bins)")
 
-    # Sidebar controls for peak detection sensitivity
     st.sidebar.header("Peak Detection Settings")
     smooth_sigma = st.sidebar.slider(
         "Smoothing (for peak detection only)", 0.5, 5.0, 1.2, 0.2
@@ -127,14 +115,12 @@ with tab1:
         value=False,
     )
 
-    # Optional filter to exclude air peak near 0
     if exclude_air_peak:
       mask = x > 5.0
       x, density, raw_counts = x[mask], density[mask], raw_counts[mask]
       dx = np.median(np.diff(x)) if len(x) > 1 else 1.0
       density = raw_counts / (np.sum(raw_counts) * dx)
 
-    # Locate initial peak centers
     y_smooth = gaussian_filter1d(density, sigma=smooth_sigma)
     detect_signal = np.log1p(y_smooth * 1000) if use_log_detect else y_smooth
     prominence_thresh = (prominence_pct / 100.0) * np.max(detect_signal)
@@ -235,7 +221,6 @@ with tab1:
           mime="text/csv",
       )
 
-      # Plot full histogram + total sum fit + individual material Gaussians
       fig, ax = plt.subplots(figsize=(12, 5.5), dpi=150)
       dx = np.median(np.diff(x)) if len(x) > 1 else 1.0
       ax.bar(
@@ -286,9 +271,6 @@ with tab1:
       ax.legend(loc="upper right", fontsize=8.5)
       st.pyplot(fig)
 
-# ==========================================
-# TAB 2: CLASSIFY NEW SCAN USING LUT
-# ==========================================
 with tab2:
   st.header("Step 2: Classify New Scan Without Chemical Analysis")
   st.write(
@@ -304,3 +286,30 @@ with tab2:
         key="lut_input",
     )
   with col2:
+    sample_file = st.file_uploader(
+        "2. Upload New Scan Histogram CSV",
+        type=["csv"],
+        key="sample_input",
+    )
+
+  active_lut = None
+  if lut_file is not None:
+    active_lut = pd.read_csv(lut_file)
+  elif "active_lut" in st.session_state:
+    active_lut = st.session_state["active_lut"]
+    st.info("Using the active LUT generated in Tab 1.")
+
+  exclude_air = st.checkbox(
+      "Exclude 'Air' / background space from solid material percentages",
+      value=True,
+  )
+
+  if active_lut is not None and sample_file is not None:
+    s_df = pd.read_csv(sample_file)
+    intensities, _, weights, s_fmt = parse_dragonfly_csv(s_df)
+
+    materials = active_lut["Material"].tolist()
+    mus = active_lut["Gaussian_Mean_Mu"].values
+    sigmas = active_lut["Gaussian_Std_Sigma"].values
+
+    probs = np.column_stack(
