@@ -2,7 +2,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.ndimage import gaussian_filter1d
-from scipy.optimise import curve_fit
+from scipy.optimize import curve_fit
 from scipy.signal import find_peaks
 from scipy.stats import norm
 import streamlit as st
@@ -74,7 +74,7 @@ tab1, tab2 = st.tabs([
 with tab1:
     st.header("Step 1: Extract All Material Peaks from Global Histogram")
     st.write(
-        "Upload your Dragonfly Histogram CSV (`Bin Start`, `Bin End`, `Value`) to"
+        "Upload your Dragonfly Histogram CSV (Bin Start, Bin End, Value) to"
         " fit individual Gaussian curves to every material peak."
     )
 
@@ -253,7 +253,7 @@ with tab1:
                     y_ind,
                     color=colors[idx],
                     linewidth=2.2,
-                    label=f"{mat_label} ($\mu$={mu:.1f}, $\sigma$={sigma:.1f})",
+                    label=rf"{mat_label} ($\mu$={mu:.1f}, $\sigma$={sigma:.1f})",
                 )
                 ax.fill_between(x_dense, y_ind, color=colors[idx], alpha=0.15)
 
@@ -267,8 +267,8 @@ with tab1:
 with tab2:
     st.header("Step 2: Classify New Scan Without Chemical Analysis")
     st.write(
-        "Upload your calibrated `material_lut.csv` and a Dragonfly Histogram CSV"
-        " (`Bin Start`, `Bin End`, `Value`) from a new scan."
+        "Upload your calibrated material_lut.csv and a Dragonfly Histogram CSV"
+        " (Bin Start, Bin End, Value) from a new scan."
     )
 
     col1, col2 = st.columns(2)
@@ -279,3 +279,67 @@ with tab2:
             key="lut_input",
         )
     with col2:
+        sample_file = st.file_uploader(
+            "2. Upload New Scan Histogram CSV",
+            type=["csv"],
+            key="sample_input",
+        )
+
+    active_lut = None
+    if lut_file is not None:
+        active_lut = pd.read_csv(lut_file)
+    elif "active_lut" in st.session_state:
+        active_lut = st.session_state["active_lut"]
+        st.info("Using the active LUT generated in Tab 1.")
+
+    exclude_air = st.checkbox(
+        "Exclude 'Air' / background space from solid material percentages",
+        value=True,
+    )
+
+    if active_lut is not None and sample_file is not None:
+        s_df = pd.read_csv(sample_file)
+        intensities, _, weights, s_fmt = parse_dragonfly_csv(s_df)
+
+        materials = active_lut["Material"].tolist()
+        mus = active_lut["Gaussian_Mean_Mu"].values
+        sigmas = active_lut["Gaussian_Std_Sigma"].values
+
+        prob_cols = [
+            norm.pdf(intensities, mu, sigma) for mu, sigma in zip(mus, sigmas)
+        ]
+        probs = np.column_stack(prob_cols)
+        assigned_idx = np.argmax(probs, axis=1)
+
+        results = []
+        total_weight = np.sum(weights)
+        for i, mat in enumerate(materials):
+            mat_weight = np.sum(weights[assigned_idx == i])
+            results.append({
+                "Material": mat,
+                "Estimated_Voxels": int(mat_weight),
+                "Total_Volume_Percent": round((mat_weight / total_weight) * 100, 2),
+            })
+
+        res_df = pd.DataFrame(results)
+
+        if exclude_air:
+            solid_mask = ~res_df["Material"].str.lower().str.contains("air|void|pore")
+            solid_total = res_df.loc[solid_mask, "Estimated_Voxels"].sum()
+            if solid_total > 0:
+                res_df["Solid_Material_Percent"] = np.where(
+                    solid_mask,
+                    np.round((res_df["Estimated_Voxels"] / solid_total) * 100, 2),
+                    0.0,
+                )
+
+        st.subheader("Estimated Material Composition")
+        st.dataframe(res_df, use_container_width=True)
+
+        res_csv = res_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="Download Composition Report (CSV)",
+            data=res_csv,
+            file_name="material_composition_report.csv",
+            mime="text/csv",
+        )
